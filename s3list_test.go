@@ -121,6 +121,9 @@ func TestOutputFormat(t *testing.T) {
 	if buf.String() != want {
 		t.Errorf("got %q, want %q", buf.String(), want)
 	}
+	if n := out.Count(); n != 2 {
+		t.Errorf("Count() = %d, want 2", n)
+	}
 }
 
 func TestRun(t *testing.T) {

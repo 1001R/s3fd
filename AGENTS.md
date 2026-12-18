@@ -10,7 +10,8 @@ space. See README.md for user-facing behavior.
 
 ## Layout
 
-- `main.go`: flag parsing, AWS config, wiring. Keep it thin.
+- `main.go`: flag parsing, AWS config (HTTP client sized to the worker
+  count), progress logging, wiring. Keep it thin.
 - `worker.go`: `Run` and the scheduler (worker pool, idle tokens, splitting,
   error propagation and cancellation).
 - `s3list.go`: `Listing` paginates one key range `(MinKey, MaxKey]`;

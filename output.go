@@ -20,9 +20,10 @@ type Entry struct {
 
 // Output serializes writes from multiple workers into a buffered writer.
 type Output struct {
-	mu  sync.Mutex
-	w   *bufio.Writer
-	buf []byte
+	mu    sync.Mutex
+	w     *bufio.Writer
+	buf   []byte
+	count int64
 }
 
 func NewOutput(w io.Writer) *Output {
@@ -50,8 +51,16 @@ func (o *Output) Write(entries []Entry) error {
 		if _, err := o.w.Write(b); err != nil {
 			return err
 		}
+		o.count++
 	}
 	return nil
+}
+
+// Count returns the number of entries written so far.
+func (o *Output) Count() int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.count
 }
 
 func (o *Output) Flush() error {

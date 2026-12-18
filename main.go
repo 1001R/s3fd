@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/pprof"
 	"time"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -28,6 +29,7 @@ func run() error {
 	region := flag.String("region", "", "AWS region (default: from AWS config/environment)")
 	numWorkers := flag.Int("workers", 16, "number of concurrent workers")
 	progress := flag.Duration("progress", 10*time.Second, "interval for progress logs (0 disables them)")
+	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile to `file`")
 	flag.Parse()
 	if *bucket == "" {
 		flag.Usage()
@@ -35,6 +37,18 @@ func run() error {
 	}
 	if *numWorkers < 1 {
 		return fmt.Errorf("-workers must be at least 1")
+	}
+
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			return fmt.Errorf("cpuprofile: %w", err)
+		}
+		defer f.Close()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			return fmt.Errorf("cpuprofile: %w", err)
+		}
+		defer pprof.StopCPUProfile()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

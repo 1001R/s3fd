@@ -2,90 +2,128 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
+// ListObjectVersionsAPI is the subset of the S3 client used by Listing.
+type ListObjectVersionsAPI interface {
+	ListObjectVersions(ctx context.Context, params *s3.ListObjectVersionsInput, optFns ...func(*s3.Options)) (*s3.ListObjectVersionsOutput, error)
+}
+
+var ErrInvalidSplit = errors.New("invalid split key")
+
+// Listing lists all object versions and delete markers with keys in the
+// half-open range (MinKey, MaxKey]. An empty MinKey means "from the start",
+// an empty MaxKey means "to the end".
 type Listing struct {
-	client          *s3.Client
+	client          ListObjectVersionsAPI
 	Bucket          string
 	keyMarker       *string
-	versionIdMarker *string
+	versionIDMarker *string
 	Count           int
 	Done            bool
 	MinKey          string
 	MaxKey          string
 }
 
-func (l *Listing) Split(key string) *Listing {
-	if l.keyMarker == nil || key < *l.keyMarker {
-		panic("invalid split key")
+func NewListing(client ListObjectVersionsAPI, bucket, minKey, maxKey string) *Listing {
+	l := &Listing{
+		client: client,
+		Bucket: bucket,
+		MinKey: minKey,
+		MaxKey: maxKey,
 	}
-	newLister := &Listing{
-		client:    l.client,
-		Bucket:    l.Bucket,
-		keyMarker: &key,
-		MinKey:    key,
-		MaxKey:    l.MaxKey,
+	if minKey != "" {
+		l.keyMarker = &minKey
 	}
-	l.MaxKey = key
-	return newLister
+	return l
 }
 
+// position returns the key up to which the listing has progressed.
+func (l *Listing) position() string {
+	if l.keyMarker != nil {
+		return *l.keyMarker
+	}
+	return l.MinKey
+}
+
+func (l *Listing) inRange(key string) bool {
+	return key > l.MinKey
+}
+
+func (l *Listing) beyondMax(key string) bool {
+	return l.MaxKey != "" && key > l.MaxKey
+}
+
+// SplitKey returns a key between the current position and MaxKey, or "" if
+// the remaining range cannot be split.
 func (l *Listing) SplitKey() (string, error) {
-	return S3SplitKey(*l.keyMarker, l.MaxKey)
+	return SplitKey(l.position(), l.MaxKey)
 }
 
-func NewListing(client *s3.Client, bucket, minKey, maxKey string) *Listing {
-	return &Listing{
-		client:    client,
-		Bucket:    bucket,
-		keyMarker: &minKey,
-		MinKey:    minKey,
-		MaxKey:    maxKey,
+// Split shrinks l to (MinKey, key] and returns a new listing for the
+// remaining range (key, MaxKey].
+func (l *Listing) Split(key string) (*Listing, error) {
+	if key <= l.position() || (l.MaxKey != "" && key >= l.MaxKey) {
+		return nil, fmt.Errorf("%w: %q not in (%q, %q)", ErrInvalidSplit, key, l.position(), l.MaxKey)
 	}
+	n := NewListing(l.client, l.Bucket, key, l.MaxKey)
+	l.MaxKey = key
+	return n, nil
 }
 
-func (l *Listing) NextPage(maxKeys int32) error {
+// NextPage fetches the next page and writes all entries in range to out.
+func (l *Listing) NextPage(ctx context.Context, maxKeys int32, out *Output) error {
 	if l.Done {
 		return nil
 	}
-	resp, err := l.client.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{
+	resp, err := l.client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 		Bucket:          &l.Bucket,
 		KeyMarker:       l.keyMarker,
-		VersionIdMarker: l.versionIdMarker,
+		VersionIdMarker: l.versionIDMarker,
 		MaxKeys:         &maxKeys,
 	})
 	if err != nil {
 		return err
 	}
-	timeFormat := "2006-01-02 15:04:05-07:00"
-	for i := 0; i < len(resp.Versions); i++ {
-		v := resp.Versions[i]
-		if *v.Key < l.MaxKey {
-			fmt.Printf("%s\t%s\t%d\t%s\n", *v.Key, *v.VersionId, *v.Size, v.LastModified.Format(timeFormat))
-			l.Count++
-		} else {
+	var entries []Entry
+	for _, v := range resp.Versions {
+		key := aws.ToString(v.Key)
+		if l.beyondMax(key) {
 			l.Done = true
 			break
 		}
+		if l.inRange(key) {
+			entries = append(entries, Entry{key, aws.ToString(v.VersionId), aws.ToInt64(v.Size), aws.ToTime(v.LastModified)})
+		}
 	}
-	for i := 0; i < len(resp.DeleteMarkers); i++ {
-		d := resp.DeleteMarkers[i]
-		if *d.Key < l.MaxKey {
-			fmt.Printf("%s\t%s\t-1\t%s\n", *d.Key, *d.VersionId, d.LastModified.Format(timeFormat))
-			l.Count++
-		} else {
+	for _, d := range resp.DeleteMarkers {
+		key := aws.ToString(d.Key)
+		if l.beyondMax(key) {
 			l.Done = true
 			break
 		}
+		if l.inRange(key) {
+			entries = append(entries, Entry{key, aws.ToString(d.VersionId), -1, aws.ToTime(d.LastModified)})
+		}
 	}
-	if !l.Done && !*resp.IsTruncated {
+	if err := out.Write(entries); err != nil {
+		return err
+	}
+	l.Count += len(entries)
+	if !aws.ToBool(resp.IsTruncated) {
 		l.Done = true
-	} else {
+	}
+	if !l.Done {
+		if resp.NextKeyMarker == nil {
+			return errors.New("truncated response without NextKeyMarker")
+		}
 		l.keyMarker = resp.NextKeyMarker
-		l.versionIdMarker = resp.NextVersionIdMarker
+		l.versionIDMarker = resp.NextVersionIdMarker
 	}
 	return nil
 }

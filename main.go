@@ -3,60 +3,52 @@ package main
 import (
 	"context"
 	"flag"
-	"log"
+	"fmt"
 	"log/slog"
 	"os"
-	"unicode/utf8"
+	"os/signal"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	slog.SetDefault(logger)
-	fBucket := flag.String("bucket", "", "Bucket")
-	// fMinSize := flag.Int64("minsize", 0, "Minimum object size")
-	// fMaxSize := flag.Int64("maxsize", -1, "Maximum object size")
-	fNumWorkers := flag.Int("workers", 4, "Number of worker threads")
+	if err := run(); err != nil {
+		slog.Error(err.Error())
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	bucket := flag.String("bucket", "", "S3 bucket to list (required)")
+	region := flag.String("region", "", "AWS region (default: from AWS config/environment)")
+	numWorkers := flag.Int("workers", 4, "number of concurrent workers")
 	flag.Parse()
-	ctx := context.TODO()
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion("eu-west-1"))
+	if *bucket == "" {
+		flag.Usage()
+		return fmt.Errorf("-bucket is required")
+	}
+	if *numWorkers < 1 {
+		return fmt.Errorf("-workers must be at least 1")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	var opts []func(*config.LoadOptions) error
+	if *region != "" {
+		opts = append(opts, config.WithRegion(*region))
+	}
+	cfg, err := config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		log.Fatalf("unable to load SDK config, %v", err)
-	}
-	s3Client := s3.NewFromConfig(cfg)
-	listings := make(chan *Listing)
-	split := make(chan struct{}, *fNumWorkers)
-	pending := make(chan int, *fNumWorkers)
-
-	for i := 0; i < *fNumWorkers; i++ {
-		go Worker(i, listings, split, pending)
+		return fmt.Errorf("unable to load SDK config: %w", err)
 	}
 
-	numChars := int(MAX_KEY - MIN_KEY)
-	wsize := numChars / *fNumWorkers
-	rem := numChars - wsize**fNumWorkers
-	minRune := MIN_KEY
-	for i := 0; i < *fNumWorkers; i++ {
-		minKey := string(utf8.AppendRune(nil, minRune))
-		maxRune := minRune + rune(wsize)
-		if *fNumWorkers-i <= rem {
-			maxRune += 1
-		}
-		maxKey := string(utf8.AppendRune(nil, maxRune))
-		pending <- 1
-		listings <- NewListing(s3Client, *fBucket, minKey, maxKey)
-		minRune = maxRune
+	out := NewOutput(os.Stdout)
+	err = Run(ctx, s3.NewFromConfig(cfg), *bucket, *numWorkers, out)
+	if ferr := out.Flush(); err == nil {
+		err = ferr
 	}
-
-	numPending := 0
-	for i := range pending {
-		numPending += i
-		slog.Info("number of pending jobs changed", "jobs", numPending)
-		if numPending == 0 {
-			break
-		}
-	}
-	close(listings)
+	return err
 }

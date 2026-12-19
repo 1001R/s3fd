@@ -100,7 +100,7 @@ func (s *scheduler) worker(ctx context.Context, id int) {
 
 func (s *scheduler) process(ctx context.Context, id int, l *Listing) {
 	logger := slog.Default().With("worker", id, "minKey", l.MinKey)
-	logger.Info("start", "maxKey", l.MaxKey)
+	logger.Debug("start", "maxKey", l.MaxKey)
 	maxKeys := firstPageSize
 	for {
 		if ctx.Err() != nil {
@@ -136,7 +136,7 @@ func (s *scheduler) process(ctx context.Context, id int, l *Listing) {
 		if err == nil && splitKey != "" {
 			var n *Listing
 			if n, err = l.Split(splitKey); err == nil {
-				logger.Info("split", "splitKey", splitKey)
+				logger.Debug("split", "splitKey", splitKey)
 				s.pending.Add(1)
 				s.listings <- n
 				continue
@@ -151,5 +151,5 @@ func (s *scheduler) process(ctx context.Context, id int, l *Listing) {
 		}
 		logger.Debug("cannot split")
 	}
-	logger.Info("done", "maxKey", l.MaxKey, "count", l.Count)
+	logger.Debug("done", "maxKey", l.MaxKey, "count", l.Count)
 }

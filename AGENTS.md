@@ -12,12 +12,20 @@ space. See README.md for user-facing behavior.
 
 - `main.go`: flag parsing, AWS config (HTTP client sized to the worker
   count), progress logging, wiring. Keep it thin.
+- `retry.go`: retryer (`-retry-mode` adaptive/standard, no retry quota) and
+  `countingRetryer`, which counts attempts, throttled attempts and retries
+  (`RetryStats`) for the progress logs. The wrapper must implement
+  `aws.RetryerV2`, otherwise the SDK bypasses `GetAttemptToken` (and with it
+  adaptive mode's rate limiting).
 - `worker.go`: `Run` and the scheduler (worker pool, idle tokens, splitting,
   error propagation and cancellation).
 - `s3list.go`: `Listing` paginates one key range `(MinKey, MaxKey]`;
   `ListObjectVersionsAPI` is the S3 client interface.
 - `s3keys.go`: pure key-space logic (`SplitKey`, `InitialBoundaries`).
 - `output.go`: thread-safe, buffered TSV output.
+- `fastparse.go`: fast parser for successful `ListObjectVersions` responses,
+  installed by swapping the SDK's `OperationDeserializer` middleware
+  (`WithFastListObjectVersions`); `-sdk-parser` disables it.
 - `*_test.go`: tests. `fake_s3_test.go` contains the in-memory S3 fake.
 
 ## Commands
@@ -27,6 +35,9 @@ gofmt -l .                 # must print nothing
 go vet ./...
 go test -race ./...        # must pass, needs no AWS access
 go test -run '^$' -fuzz FuzzSplitKey -fuzztime 30s .   # after touching s3keys.go
+go test -run '^$' -fuzz FuzzFastParserKeys -fuzztime 30s .     # after touching fastparse.go
+go test -run '^$' -fuzz FuzzFastParserNoPanic -fuzztime 30s .
+go test -run '^$' -bench ListObjectVersions .                  # parser performance
 ```
 
 The Go version is pinned in `go.mod` / `mise.toml`.
@@ -52,6 +63,10 @@ The Go version is pinned in `go.mod` / `mise.toml`.
   and follow-up `context canceled` errors are logged at debug level only, but
   each listing must still call `pending.Done()` and return its idle token.
 - Output lines must only be written via `Output`, never directly to stdout.
+- The fast parser must produce the same values as the SDK for every field it
+  populates (`compareParsers` in `fastparse_test.go`). Non-2xx responses must
+  always be delegated to the SDK's deserializer. If `Listing` starts using a
+  new response field, add it to the parser and to `summarize` in the tests.
 
 ## Conventions
 

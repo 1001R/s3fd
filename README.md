@@ -16,49 +16,69 @@ go build
 ./s3fd -bucket my-bucket [-region eu-west-1] [-workers 32] > listing.tsv
 ```
 
-| Flag          | Default                        | Description                              |
-|---------------|--------------------------------|------------------------------------------|
-| `-bucket`     | (required)                     | Bucket to list                           |
-| `-region`     | from AWS config / `AWS_REGION` | AWS region of the bucket                 |
-| `-workers`    | `16`                           | Number of concurrent workers (see below) |
-| `-progress`   | `10s`                          | Interval for progress logs, `0` disables |
-| `-cpuprofile` | (none)                         | Write a CPU profile to the given file    |
+| Flag           | Default                        | Description                                   |
+|----------------|--------------------------------|-----------------------------------------------|
+| `-bucket`      | (required)                     | Bucket to list                                |
+| `-region`      | from AWS config / `AWS_REGION` | AWS region of the bucket                      |
+| `-workers`     | `32`                           | Number of concurrent workers (see below)      |
+| `-max-retries` | `10`                           | Maximum retries per request (e.g. throttling) |
+| `-retry-mode`  | `adaptive`                     | `adaptive` or `standard` (see below)          |
+| `-progress`    | `10s`                          | Interval for progress logs, `0` disables      |
+| `-cpuprofile`  | (none)                         | Write a CPU profile to the given file         |
+| `-sdk-parser`  | `false`                        | Use the AWS SDK's response parser (slow)      |
 
 Credentials are resolved with the default AWS SDK chain (environment, shared
 config/profile, SSO, instance role, ...). The caller needs
 `s3:ListBucketVersions` on the bucket.
 
-Progress (entries listed and entries/s in the last interval), a final summary
-and errors are logged to stderr. The exit code is non-zero if any request
+Progress (entries listed, entries and requests per second, throttled
+attempts and retries in the last interval), a final summary and errors are
+logged to stderr. The exit code is non-zero if any request
 fails or the run is cancelled (Ctrl-C); the output is incomplete in that case.
 
 ### Choosing the number of workers
 
-The default of 16 workers is a good choice in most cases. Workers spend part
-of their time waiting for S3, so a few workers per core are needed to keep the
-CPU busy. Once the CPU is saturated, more workers do not help.
+The default of 32 workers is a good starting point. Measured on EC2 (4 cores,
+in the bucket's region, output to `/dev/null`):
 
-Measured on EC2 (4 cores, in the bucket's region, output to `/dev/null`):
+| Parser          | Workers | Entries/s | CPU             | Notes                     |
+|-----------------|---------|-----------|-----------------|---------------------------|
+| SDK             | 16      | ~68k      | all cores > 95% | CPU-bound                 |
+| SDK             | 32      | ~70k      | not measured    | CPU-bound                 |
+| built-in        | 48      | ~350k     | ~40%            | ~350 requests/s           |
+| built-in        | 64      | peak ~450k, then < 70k | –  | throttled by S3 (`SlowDown`) |
 
-| Workers | Entries/s | CPU             |
-|---------|-----------|-----------------|
-| 16      | ~68k      | all cores > 95% |
-| 32      | ~70k      | not measured    |
+With the built-in parser the limit is **S3's request rate**, not the CPU. For
+listing, S3 throttled at roughly 400–500 requests per second on the measured
+bucket. That is far below the documented 5,500 requests per second per prefix,
+which apply to GET/HEAD requests. S3 partitions buckets internally and adapts
+its limits over time, so the limit differs between buckets. More workers or
+cores do not help beyond that point.
 
-So inside AWS the limit is **CPU**, mostly spent processing S3 responses,
-not S3 itself (16 workers make only ~70 requests per second). Throughput
-scales with the number of cores, so a compute-optimized instance with more
-cores is the most effective way to go faster.
+Throttling slows the run down rather than failing it: requests are retried up
+to `-max-retries` times, and the SDK's overall retry quota, which would make
+requests fail under sustained throttling, is disabled. How the client reacts
+to throttling depends on `-retry-mode`:
 
-Other factors:
+- `adaptive` (default): the SDK's adaptive mode. In addition to retrying with
+  backoff, it limits the request rate of the whole client and reduces it by
+  ~30% on *every* throttled response. With many workers, a burst of
+  throttled responses can reduce the rate drastically, and it recovers only
+  slowly. With 64 workers, throughput first peaked at ~450k entries/s and then
+  dropped below 70k.
+- `standard`: exponential backoff with jitter per request only; the other
+  requests are not slowed down.
+
+Which mode works better is being evaluated.
+
+The progress logs show `requestsPerSec` as well as the number of `throttled`
+attempts and `retries` in each interval; the final summary contains the
+totals. To tune, try e.g. 16, 32 and 48 workers and stop increasing once
+`entriesPerSec` stops growing or throttled attempts appear. Other factors:
 
 - **Latency**: each page of 1,000 entries takes one round trip. Far from the
-  bucket's region (e.g. on a laptop) more time is spent waiting, and more
-  workers can help. Tune by trying e.g. 16, 32 and 64 and watching
-  `entriesPerSec` in the progress logs.
-- **S3 request rate**: S3 throttles at roughly 5,500 read requests per second
-  per prefix, returning `503 SlowDown`. This is far from being reached at the
-  rates above.
+  bucket's region (e.g. on a laptop) more time is spent waiting per request,
+  and more workers are needed for the same throughput.
 - **Key distribution**: only up to 95 initial ranges exist (one per printable
   character); additional workers start idle and receive work through splits.
 - **Output**: all lines go through a single buffered writer. Redirect stdout
@@ -114,16 +134,41 @@ Lines are **not sorted**: ranges are listed concurrently. Pipe through
   (`SplitKey`), shrinks its own range, and queues the upper part.
 - The run finishes when all ranges are done.
 
+## Response parsing
+
+Successful `ListObjectVersions` responses are parsed by a small built-in XML
+parser (`fastparse.go`) instead of the SDK's generic deserializer. The SDK is
+still used for everything else: credentials, signing, retries, endpoints and
+error responses (any non-2xx status is handed to the SDK's parser).
+
+The parser only fills in the fields s3fd needs (keys, version ids, sizes,
+timestamps, `IsLatest` and the pagination markers). Unlike the SDK, it reports
+an S3 `<Error>` document sent with status 200 as an error. Use `-sdk-parser`
+to switch back to the SDK's parser, e.g. to rule out a parser problem.
+
+On EC2 this raised throughput from ~70k to ~350k entries/s (see above).
+Local benchmark (one page of 1,000 versions, including the SDK's middleware):
+
+| Parser      | Time per page | Allocations per page |
+|-------------|---------------|----------------------|
+| SDK         | ~4.9 ms       | ~113,000             |
+| built-in    | ~0.45 ms      | ~340                 |
+
 ## Development
 
 ```sh
 go test -race ./...                              # unit tests (no AWS access needed)
 go test -run '^$' -fuzz FuzzSplitKey -fuzztime 30s .
+go test -run '^$' -fuzz FuzzFastParserKeys -fuzztime 30s .
+go test -run '^$' -fuzz FuzzFastParserNoPanic -fuzztime 30s .
+go test -run '^$' -bench ListObjectVersions .   # SDK vs. built-in parser
 ```
 
 Tests use an in-memory fake implementing `ListObjectVersionsAPI`, which
 emulates S3 pagination. It uses exclusive `KeyMarker` semantics like real S3,
 and can optionally emulate inclusive semantics to check the safeguard filter.
+The response parser is tested by running a real S3 client against canned HTTP
+responses with both parsers and comparing the results.
 
 ## License
 

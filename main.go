@@ -11,6 +11,7 @@ import (
 	"runtime/pprof"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -24,12 +25,22 @@ func main() {
 }
 
 func run() error {
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	slog.SetDefault(
+		slog.New(
+			slog.NewTextHandler(
+				os.Stderr,
+				&slog.HandlerOptions{Level: slog.LevelInfo},
+			),
+		),
+	)
 	bucket := flag.String("bucket", "", "S3 bucket to list (required)")
 	region := flag.String("region", "", "AWS region (default: from AWS config/environment)")
-	numWorkers := flag.Int("workers", 16, "number of concurrent workers")
+	numWorkers := flag.Int("workers", 32, "number of concurrent workers")
+	maxRetries := flag.Int("max-retries", 10, "maximum number of retries per request, e.g. when throttled by S3")
+	retryMode := flag.String("retry-mode", retryModeAdaptive, "retry mode: "+retryModeAdaptive+" (SDK limits the overall request rate on throttling) or "+retryModeStandard+" (backoff per request only)")
 	progress := flag.Duration("progress", 10*time.Second, "interval for progress logs (0 disables them)")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile to `file`")
+	sdkParser := flag.Bool("sdk-parser", false, "parse responses with the (slower) AWS SDK parser instead of the built-in one")
 	flag.Parse()
 	if *bucket == "" {
 		flag.Usage()
@@ -37,6 +48,14 @@ func run() error {
 	}
 	if *numWorkers < 1 {
 		return fmt.Errorf("-workers must be at least 1")
+	}
+	if *maxRetries < 0 {
+		return fmt.Errorf("-max-retries must not be negative")
+	}
+	stats := &RetryStats{}
+	retryer, err := newRetryer(*retryMode, *maxRetries, stats)
+	if err != nil {
+		return fmt.Errorf("-retry-mode: %w", err)
 	}
 
 	if *cpuProfile != "" {
@@ -56,6 +75,7 @@ func run() error {
 
 	opts := []func(*config.LoadOptions) error{
 		config.WithHTTPClient(newHTTPClient(*numWorkers)),
+		config.WithRetryer(func() aws.Retryer { return retryer }),
 	}
 	if *region != "" {
 		opts = append(opts, config.WithRegion(*region))
@@ -70,15 +90,20 @@ func run() error {
 	if *progress > 0 {
 		done := make(chan struct{})
 		defer close(done)
-		go logProgress(out, start, *progress, done)
+		go logProgress(out, stats, start, *progress, done)
 	}
-	err = Run(ctx, s3.NewFromConfig(cfg), *bucket, *numWorkers, out)
+	var s3Opts []func(*s3.Options)
+	if !*sdkParser {
+		s3Opts = append(s3Opts, WithFastListObjectVersions)
+	}
+	err = Run(ctx, s3.NewFromConfig(cfg, s3Opts...), *bucket, *numWorkers, out)
 	if ferr := out.Flush(); err == nil {
 		err = ferr
 	}
 	elapsed := time.Since(start)
 	slog.Info("finished", "entries", out.Count(), "elapsed", elapsed.Round(time.Millisecond),
-		"entriesPerSec", rate(out.Count(), elapsed), "ok", err == nil)
+		"entriesPerSec", rate(out.Count(), elapsed), "requests", stats.Attempts.Load(),
+		"throttled", stats.Throttled.Load(), "retries", stats.Retries.Load(), "ok", err == nil)
 	return err
 }
 
@@ -91,19 +116,29 @@ func newHTTPClient(numWorkers int) *awshttp.BuildableClient {
 	})
 }
 
-func logProgress(out *Output, start time.Time, interval time.Duration, done <-chan struct{}) {
+// logProgress periodically logs the number of entries written, the rates of
+// entries and requests in the last interval, and the number of throttled
+// attempts and retries in the last interval.
+func logProgress(out *Output, stats *RetryStats, start time.Time, interval time.Duration, done <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	var last int64
+	var lastEntries, lastAttempts, lastThrottled, lastRetries int64
 	lastTime := start
 	for {
 		select {
 		case <-done:
 			return
 		case now := <-ticker.C:
-			n := out.Count()
-			slog.Info("progress", "entries", n, "entriesPerSec", rate(n-last, now.Sub(lastTime)))
-			last, lastTime = n, now
+			entries := out.Count()
+			attempts, throttled, retries := stats.Attempts.Load(), stats.Throttled.Load(), stats.Retries.Load()
+			d := now.Sub(lastTime)
+			slog.Info("progress", "entries", entries,
+				"entriesPerSec", rate(entries-lastEntries, d),
+				"requestsPerSec", rate(attempts-lastAttempts, d),
+				"throttled", throttled-lastThrottled,
+				"retries", retries-lastRetries)
+			lastEntries, lastAttempts, lastThrottled, lastRetries = entries, attempts, throttled, retries
+			lastTime = now
 		}
 	}
 }

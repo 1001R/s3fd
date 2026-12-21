@@ -143,7 +143,7 @@ func TestRun(t *testing.T) {
 				f.inclusiveKeyMarker = inclusive
 				var buf bytes.Buffer
 				out := NewOutput(&buf)
-				if err := Run(context.Background(), f, "bucket", workers, out); err != nil {
+				if err := Run(context.Background(), f, "bucket", workers, out, nil); err != nil {
 					t.Fatal(err)
 				}
 				out.Flush()
@@ -157,7 +157,7 @@ func TestRun(t *testing.T) {
 
 func TestRunEmptyBucket(t *testing.T) {
 	var buf bytes.Buffer
-	if err := Run(context.Background(), newFakeS3(), "bucket", 4, NewOutput(&buf)); err != nil {
+	if err := Run(context.Background(), newFakeS3(), "bucket", 4, NewOutput(&buf), nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -165,7 +165,7 @@ func TestRunEmptyBucket(t *testing.T) {
 func TestRunError(t *testing.T) {
 	f := newFakeS3("a", "b")
 	f.err = errors.New("boom")
-	if err := Run(context.Background(), f, "bucket", 4, NewOutput(&bytes.Buffer{})); !errors.Is(err, f.err) {
+	if err := Run(context.Background(), f, "bucket", 4, NewOutput(&bytes.Buffer{}), nil); !errors.Is(err, f.err) {
 		t.Errorf("Run error = %v, want %v", err, f.err)
 	}
 }
@@ -175,7 +175,7 @@ func runSplits(t *testing.T, f *fakeS3, workers int) int {
 	t.Helper()
 	var buf bytes.Buffer
 	out := NewOutput(&buf)
-	if err := Run(context.Background(), f, "bucket", workers, out); err != nil {
+	if err := Run(context.Background(), f, "bucket", workers, out, nil); err != nil {
 		t.Fatal(err)
 	}
 	out.Flush()
@@ -253,7 +253,7 @@ func TestRunStopsAfterError(t *testing.T) {
 			}
 			return nil
 		}
-		err := Run(context.Background(), f, "bucket", 8, NewOutput(&bytes.Buffer{}))
+		err := Run(context.Background(), f, "bucket", 8, NewOutput(&bytes.Buffer{}), nil)
 		if !errors.Is(err, boom) {
 			t.Fatalf("Run error = %v, want %v", err, boom)
 		}
@@ -275,7 +275,7 @@ func TestRunParentCancelled(t *testing.T) {
 		}
 		return nil
 	}
-	if err := Run(ctx, f, "bucket", 4, NewOutput(&bytes.Buffer{})); !errors.Is(err, context.Canceled) {
+	if err := Run(ctx, f, "bucket", 4, NewOutput(&bytes.Buffer{}), nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("Run error = %v, want context.Canceled", err)
 	}
 }

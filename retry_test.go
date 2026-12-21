@@ -15,8 +15,6 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-var retryModes = []string{retryModeAdaptive, retryModeStandard}
-
 func noBackoff(so *retry.StandardOptions) {
 	so.Backoff = retry.BackoffDelayerFunc(func(int, error) (time.Duration, error) { return 0, nil })
 }
@@ -24,13 +22,9 @@ func noBackoff(so *retry.StandardOptions) {
 // fakeStatusClient returns an S3 client whose n-th attempt (1-based) is
 // answered with the status and S3 error code returned by respond; an empty
 // code means success.
-func fakeStatusClient(t *testing.T, mode string, maxRetries int, respond func(n int) (int, string)) (*s3.Client, *RetryStats) {
-	t.Helper()
+func fakeStatusClient(maxRetries int, respond func(n int) (int, string)) (*s3.Client, *RetryStats) {
 	stats := &RetryStats{}
-	r, err := newRetryer(mode, maxRetries, stats, noBackoff)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := newRetryer(maxRetries, stats, noBackoff)
 	n := 0
 	client := s3.New(s3.Options{
 		Region:      "eu-west-1",
@@ -62,27 +56,23 @@ func checkStats(t *testing.T, s *RetryStats, attempts, throttled, retries int64)
 }
 
 func TestRetryerThrottling(t *testing.T) {
-	for _, mode := range retryModes {
-		t.Run(mode, func(t *testing.T) {
-			// throttled twice, then successful
-			client, stats := fakeStatusClient(t, mode, 10, func(n int) (int, string) {
-				if n <= 2 {
-					return 503, "SlowDown"
-				}
-				return 200, ""
-			})
-			if err := listOnce(client); err != nil {
-				t.Fatalf("expected success after retries: %v", err)
-			}
-			checkStats(t, stats, 3, 2, 2)
-		})
+	// throttled twice, then successful
+	client, stats := fakeStatusClient(10, func(n int) (int, string) {
+		if n <= 2 {
+			return 503, "SlowDown"
+		}
+		return 200, ""
+	})
+	if err := listOnce(client); err != nil {
+		t.Fatalf("expected success after retries: %v", err)
 	}
+	checkStats(t, stats, 3, 2, 2)
 }
 
 func TestRetryerGivesUp(t *testing.T) {
 	// throttled on every attempt: the last throttled attempt is counted,
 	// but not retried
-	client, stats := fakeStatusClient(t, retryModeStandard, 2, func(int) (int, string) { return 503, "SlowDown" })
+	client, stats := fakeStatusClient(2, func(int) (int, string) { return 503, "SlowDown" })
 	err := listOnce(client)
 	var apiErr smithy.APIError
 	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "SlowDown" {
@@ -93,7 +83,7 @@ func TestRetryerGivesUp(t *testing.T) {
 
 func TestRetryerNonThrottleError(t *testing.T) {
 	// a retryable error that is not throttling counts as retry only
-	client, stats := fakeStatusClient(t, retryModeStandard, 10, func(n int) (int, string) {
+	client, stats := fakeStatusClient(10, func(n int) (int, string) {
 		if n == 1 {
 			return 500, "InternalError"
 		}
@@ -106,22 +96,10 @@ func TestRetryerNonThrottleError(t *testing.T) {
 }
 
 func TestRetryerMaxAttempts(t *testing.T) {
-	for _, mode := range retryModes {
-		for _, retries := range []int{0, 3, 10} {
-			r, err := newRetryer(mode, retries, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := r.MaxAttempts(); got != retries+1 {
-				t.Errorf("%s: MaxAttempts() = %d, want %d", mode, got, retries+1)
-			}
+	for _, retries := range []int{0, 3, 10} {
+		if got := newRetryer(retries, nil).MaxAttempts(); got != retries+1 {
+			t.Errorf("MaxAttempts() = %d, want %d", got, retries+1)
 		}
-	}
-}
-
-func TestRetryerUnknownMode(t *testing.T) {
-	if _, err := newRetryer("fast", 3, nil); err == nil {
-		t.Error("expected error for unknown retry mode")
 	}
 }
 
@@ -140,13 +118,7 @@ func TestRetryerNoRetryQuota(t *testing.T) {
 	if !exhausted(retry.NewStandard()) {
 		t.Error("SDK default: expected the retry quota to be exhausted")
 	}
-	for _, mode := range retryModes {
-		r, err := newRetryer(mode, 10, &RetryStats{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if exhausted(r) {
-			t.Errorf("%s: retry quota exhausted", mode)
-		}
+	if exhausted(newRetryer(10, &RetryStats{})) {
+		t.Error("retry quota exhausted")
 	}
 }

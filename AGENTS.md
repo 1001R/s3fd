@@ -12,11 +12,15 @@ space. See README.md for user-facing behavior.
 
 - `main.go`: flag parsing, AWS config (HTTP client sized to the worker
   count), progress logging, wiring. Keep it thin.
-- `retry.go`: retryer (`-retry-mode` adaptive/standard, no retry quota) and
+- `retry.go`: retryer (standard backoff, no retry quota) and
   `countingRetryer`, which counts attempts, throttled attempts and retries
   (`RetryStats`) for the progress logs. The wrapper must implement
-  `aws.RetryerV2`, otherwise the SDK bypasses `GetAttemptToken` (and with it
-  adaptive mode's rate limiting).
+  `aws.RetryerV2`, otherwise the SDK bypasses `GetAttemptToken`.
+- `throttle.go`: attributes throttled attempts to listings.
+  `Listing.NextPage` puts a recorder callback into the request context; the
+  retryer calls it (synchronously, in the worker's goroutine) for each
+  throttled attempt; `ThrottleRegistry` collects the ranges for the progress
+  logs.
 - `worker.go`: `Run` and the scheduler (worker pool, idle tokens, splitting,
   error propagation and cancellation).
 - `s3list.go`: `Listing` paginates one key range `(MinKey, MaxKey]`;
@@ -63,6 +67,10 @@ The Go version is pinned in `go.mod` / `mise.toml`.
   and follow-up `context canceled` errors are logged at debug level only, but
   each listing must still call `pending.Done()` and return its idle token.
 - Output lines must only be written via `Output`, never directly to stdout.
+- Concurrency is fixed (`-workers`); there is deliberately no adaptive
+  throttling control. Reactive strategies (the SDK's adaptive retry mode, a
+  global AIMD controller) collapsed throughput on a real bucket (see README).
+  Do not reintroduce them without measurements against real S3.
 - The fast parser must produce the same values as the SDK for every field it
   populates (`compareParsers` in `fastparse_test.go`). Non-2xx responses must
   always be delegated to the SDK's deserializer. If `Listing` starts using a

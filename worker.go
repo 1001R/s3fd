@@ -33,9 +33,10 @@ type scheduler struct {
 }
 
 // Run lists all object versions of bucket using numWorkers concurrent workers
-// and writes them to out. It returns the first error encountered, or the
+// and writes them to out. If throttles is not nil, throttled attempts are
+// recorded there per listing. It returns the first error encountered, or the
 // parent context's error if the run was cancelled before completion.
-func Run(parent context.Context, client ListObjectVersionsAPI, bucket string, numWorkers int, out *Output) error {
+func Run(parent context.Context, client ListObjectVersionsAPI, bucket string, numWorkers int, out *Output, throttles *ThrottleRegistry) error {
 	if numWorkers < 1 {
 		numWorkers = 1
 	}
@@ -55,7 +56,9 @@ func Run(parent context.Context, client ListObjectVersionsAPI, bucket string, nu
 	bounds := InitialBoundaries(numWorkers)
 	for _, maxKey := range append(bounds, "") {
 		s.pending.Add(1)
-		s.listings <- NewListing(client, bucket, minKey, maxKey)
+		l := NewListing(client, bucket, minKey, maxKey)
+		l.throttles = throttles
+		s.listings <- l
 		minKey = maxKey
 	}
 	// With more than 95 workers there are fewer initial ranges than workers

@@ -28,6 +28,8 @@ type Listing struct {
 	Done            bool
 	MinKey          string
 	MaxKey          string
+	// throttles, if not nil, records throttled attempts of this listing.
+	throttles *ThrottleRegistry
 }
 
 func NewListing(client ListObjectVersionsAPI, bucket, minKey, maxKey string) *Listing {
@@ -72,6 +74,7 @@ func (l *Listing) Split(key string) (*Listing, error) {
 		return nil, fmt.Errorf("%w: %q not in (%q, %q)", ErrInvalidSplit, key, l.position(), l.MaxKey)
 	}
 	n := NewListing(l.client, l.Bucket, key, l.MaxKey)
+	n.throttles = l.throttles
 	l.MaxKey = key
 	return n, nil
 }
@@ -80,6 +83,9 @@ func (l *Listing) Split(key string) (*Listing, error) {
 func (l *Listing) NextPage(ctx context.Context, maxKeys int32, out *Output) error {
 	if l.Done {
 		return nil
+	}
+	if l.throttles != nil {
+		ctx = withThrottleRecorder(ctx, func() { l.throttles.record(l) })
 	}
 	resp, err := l.client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 		Bucket:          &l.Bucket,

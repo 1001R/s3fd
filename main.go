@@ -37,7 +37,6 @@ func run() error {
 	region := flag.String("region", "", "AWS region (default: from AWS config/environment)")
 	numWorkers := flag.Int("workers", 32, "number of concurrent workers")
 	maxRetries := flag.Int("max-retries", 10, "maximum number of retries per request, e.g. when throttled by S3")
-	retryMode := flag.String("retry-mode", retryModeAdaptive, "retry mode: "+retryModeAdaptive+" (SDK limits the overall request rate on throttling) or "+retryModeStandard+" (backoff per request only)")
 	progress := flag.Duration("progress", 10*time.Second, "interval for progress logs (0 disables them)")
 	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile to `file`")
 	sdkParser := flag.Bool("sdk-parser", false, "parse responses with the (slower) AWS SDK parser instead of the built-in one")
@@ -53,10 +52,7 @@ func run() error {
 		return fmt.Errorf("-max-retries must not be negative")
 	}
 	stats := &RetryStats{}
-	retryer, err := newRetryer(*retryMode, *maxRetries, stats)
-	if err != nil {
-		return fmt.Errorf("-retry-mode: %w", err)
-	}
+	retryer := newRetryer(*maxRetries, stats)
 
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)
@@ -85,18 +81,22 @@ func run() error {
 		return fmt.Errorf("unable to load SDK config: %w", err)
 	}
 
-	out := NewOutput(os.Stdout)
-	start := time.Now()
-	if *progress > 0 {
-		done := make(chan struct{})
-		defer close(done)
-		go logProgress(out, stats, start, *progress, done)
-	}
 	var s3Opts []func(*s3.Options)
 	if !*sdkParser {
 		s3Opts = append(s3Opts, WithFastListObjectVersions)
 	}
-	err = Run(ctx, s3.NewFromConfig(cfg, s3Opts...), *bucket, *numWorkers, out)
+	client := s3.NewFromConfig(cfg, s3Opts...)
+
+	out := NewOutput(os.Stdout)
+	start := time.Now()
+	var throttles *ThrottleRegistry
+	if *progress > 0 {
+		throttles = NewThrottleRegistry()
+		done := make(chan struct{})
+		defer close(done)
+		go logProgress(out, stats, throttles, start, *progress, done)
+	}
+	err = Run(ctx, client, *bucket, *numWorkers, out, throttles)
 	if ferr := out.Flush(); err == nil {
 		err = ferr
 	}
@@ -116,10 +116,15 @@ func newHTTPClient(numWorkers int) *awshttp.BuildableClient {
 	})
 }
 
+// maxLoggedThrottledRanges is the maximum number of throttled ranges logged
+// per progress interval.
+const maxLoggedThrottledRanges = 5
+
 // logProgress periodically logs the number of entries written, the rates of
-// entries and requests in the last interval, and the number of throttled
-// attempts and retries in the last interval.
-func logProgress(out *Output, stats *RetryStats, start time.Time, interval time.Duration, done <-chan struct{}) {
+// entries and requests in the last interval, the number of throttled
+// attempts and retries in the last interval. The most throttled key ranges of
+// the interval are logged in separate lines.
+func logProgress(out *Output, stats *RetryStats, throttles *ThrottleRegistry, start time.Time, interval time.Duration, done <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var lastEntries, lastAttempts, lastThrottled, lastRetries int64
@@ -132,11 +137,18 @@ func logProgress(out *Output, stats *RetryStats, start time.Time, interval time.
 			entries := out.Count()
 			attempts, throttled, retries := stats.Attempts.Load(), stats.Throttled.Load(), stats.Retries.Load()
 			d := now.Sub(lastTime)
-			slog.Info("progress", "entries", entries,
+			attrs := []any{"entries", entries,
 				"entriesPerSec", rate(entries-lastEntries, d),
 				"requestsPerSec", rate(attempts-lastAttempts, d),
-				"throttled", throttled-lastThrottled,
-				"retries", retries-lastRetries)
+				"throttled", throttled - lastThrottled,
+				"retries", retries - lastRetries}
+			ranges := throttles.Take()
+			attrs = append(attrs, "throttledRanges", len(ranges))
+			slog.Info("progress", attrs...)
+			for _, r := range ranges[:min(len(ranges), maxLoggedThrottledRanges)] {
+				slog.Info("throttled range", "throttled", r.Count,
+					"minKey", r.MinKey, "position", r.Position, "maxKey", r.MaxKey)
+			}
 			lastEntries, lastAttempts, lastThrottled, lastRetries = entries, attempts, throttled, retries
 			lastTime = now
 		}
